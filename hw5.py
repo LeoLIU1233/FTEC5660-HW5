@@ -31,6 +31,7 @@ import argparse
 import ast
 import csv
 import json
+import math
 import operator
 import os
 import random
@@ -64,12 +65,171 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     """Answer ONE question with the given instructions; return a number.
 
     ``item`` has "id", "report" (the table and the text) and "question".
-    This simple version makes one call. You may change it, e.g. ask for a
-    formula and compute it with calc(formula), the provided calculator.
+    The analyst returns both a numeric answer and a numeric-only formula.  The
+    formula is evaluated locally when possible, which avoids arithmetic slips
+    in the model's final answer.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    system = (
+        instructions
+        + "\n\nFollow these answer-format and calculation rules:\n"
+        + ANSWER_FORMAT
+        + "\nAlso include \"formula\": a numeric-only arithmetic expression "
+          "containing only the report values needed for the calculation. "
+          "Use * for multiplication, / for division, and ** for powers. "
+          "Do not put cell names, descriptions, $, commas, or % in the formula. "
+          "Compute percentages as percentage numbers, not fractions. "
+          "Never round intermediate or final values."
+    )
+    user = (
+        f"QUESTION TYPE: {_question_kind(item['question'])}\n\n"
+        f"{item['report']}\n\nQUESTION: {item['question']}"
+    )
+    data = parse_json(ask(llm, system, user))
+
+    # Evaluate the model's formula rather than trusting potentially slip-prone
+    # mental arithmetic.  Fall back to its reported answer when the expression
+    # uses notation that the safe calculator cannot parse.
+    formula = str(data.get("formula") or "").strip()
+    if formula and not re.search(r"\bround\s*\(", formula, re.I):
+        value = calc(formula)
+        if value is not None and math.isfinite(value):
+            return value
+    return to_float(data.get("answer"))
+
+
+def _question_kind(question: str) -> str:
+    """A generic question-shape label, used only to sample errors by kind."""
+    text = " ".join(question.lower().split())
+    if "as a share" in text and "change from" in text:
+        return "share_change"
+    if text.startswith("what was the change"):
+        return "change"
+    if text.startswith("what was the growth"):
+        return "growth"
+    if text.startswith("by how much"):
+        return "amount_change"
+    if text.startswith("what was the average"):
+        return "average"
+    if text.startswith("what was the ratio"):
+        return "ratio"
+    return "other"
+
+
+def _diverse_rows(rows: list[dict], limit: int, offset: int = 0) -> list[dict]:
+    """Pick rows round-robin across question kinds, then by row order."""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(_question_kind(row["question"]), []).append(row)
+    result: list[dict] = []
+    depth = 0
+    ordered_kinds = sorted(groups)
+    while len(result) < limit:
+        added = False
+        for kind in ordered_kinds:
+            group = groups[kind]
+            if depth >= len(group):
+                continue
+            result.append(group[(depth + offset) % len(group)])
+            added = True
+            if len(result) >= limit:
+                break
+        if not added:
+            break
+        depth += 1
+    return result
+
+
+def _row_example(row: dict, with_analyst_answer: bool) -> str:
+    """A compact, generic row excerpt for the optimizer."""
+    report = row["report"].strip()
+    if len(report) > 3500:
+        report = report[:3500] + "\n[report excerpt truncated]"
+    parts = [
+        f"--- {row['id']}",
+        report,
+        f"QUESTION: {row['question']}",
+    ]
+    if with_analyst_answer:
+        parts.append(f"ANALYST ANSWERED: {row['model_answer']}")
+    parts.append(f"CORRECT ANSWER: {row['correct_answer']}")
+    return "\n".join(parts)
+
+
+def _clean_instructions(text: str) -> str:
+    """Extract just the replacement instructions from an optimizer reply."""
+    data = parse_json(text)
+    if isinstance(data.get("instructions"), str):
+        text = data["instructions"]
+    text = str(text or "").strip()
+    text = re.sub(r"^```(?:text|markdown)?\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*```$", "", text)
+    text = re.sub(r"^(?:NEW |REVISED )?INSTRUCTIONS\s*:\s*", "",
+                  text, flags=re.I)
+
+    # LLM optimizers occasionally add an explicitly harmful rounding rule.
+    # Remove such lines, then enforce precision again in the prompt.
+    safe_lines = []
+    for line in text.splitlines():
+        lower = line.lower()
+        negated = any(word in lower for word in
+                      ("do not round", "never round", "avoid rounding",
+                       "don't round"))
+        harmful = (
+            re.search(r"\bround(?:ed|ing)?\b", lower)
+            and re.search(r"decimal|nearest|whole|integer|one digit|two digit",
+                          lower)
+            and not negated
+        )
+        if not harmful:
+            safe_lines.append(line)
+    text = "\n".join(safe_lines).strip()
+    if not re.search(r"\b(?:do not|never)\s+round|avoid rounding", text, re.I):
+        text += ("\nPreserve full available precision; do not round "
+                 "intermediate or final calculations.")
+    return text
+
+
+def _optimizer_prompt(current: str, learn_score: float, wrong: list[dict],
+                      right: list[dict], round_number: int) -> str:
+    """Build evidence-focused optimizer instructions for one revision."""
+    chosen_wrong = _diverse_rows(wrong, limit=8, offset=round_number - 1)
+    anchors = _diverse_rows(right, limit=6, offset=round_number - 1)
+    mistakes = "\n\n".join(_row_example(r, True) for r in chosen_wrong)
+    correct = "\n\n".join(_row_example(r, False) for r in anchors)
+    return f"""You are improving reusable instructions for an equity-research
+analyst. Infer the desk's general numerical answer conventions from the
+worked examples below. The desk style is not written anywhere.
+
+CURRENT INSTRUCTIONS
+{current}
+
+CURRENT ACCURACY ON THE LEARNING SET
+{learn_score:.1f}%
+
+FAILED EXAMPLES (different question shapes are shown)
+{mistakes or "[No failures in the sampled learning set.]"}
+
+CORRECT EXAMPLES FOR CONTRAST
+{correct or "[No correct examples available.]"}
+
+Write one complete replacement instruction set for the analyst. Requirements:
+1. Diagnose which failed examples reflect a wrong calculation convention and
+   state precise, testable rules for each relevant question shape.
+2. Infer rules from the numerical evidence; distinguish total change from
+   annualized/compound growth, amount from percentage, relative change from
+   percentage-point change, and direct ratios from averages when the examples
+   support such a distinction.
+3. Keep rules that are not contradicted by the evidence. Preserve useful
+   table-search and unit rules from the current instructions.
+4. Give general rules only. Do not mention company names, example IDs, or the
+   specific numeric values shown. The same instructions must work on unseen
+   companies and tables.
+5. Explicitly describe sign conventions and whether a percentage is a
+   percentage number.
+6. Do not round any intermediate or final result.
+7. Return only the full replacement instructions, with no analysis, headings
+   such as "Analysis", or code fences.
+"""
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -97,8 +257,82 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    rounds = max(0, min(int(max_rounds), MAX_ROUNDS))
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    learn_score, learn_rows = score(llm, best, learn)
+    history: list[dict] = [{
+        "round": 0,
+        "check_score": best_check,
+        "best_check_score": best_check,
+        "learn_score": learn_score,
+        "kept": True,
+        "instructions": best,
+    }]
+
+    system = (
+        "You are an optimizer that rewrites analyst instructions from evidence. "
+        "Return a complete, reusable replacement instruction set and follow the "
+        "user's output constraints exactly."
+    )
+    for round_number in range(1, rounds + 1):
+        wrong = [row for row in learn_rows if not row["correct"]]
+        right = [row for row in learn_rows if row["correct"]]
+
+        # Further revisions are no longer evidence-based once every learning
+        # example is answered correctly.
+        if not wrong:
+            history.append({
+                "round": round_number,
+                "check_score": best_check,
+                "best_check_score": best_check,
+                "learn_score": learn_score,
+                "kept": False,
+                "instructions": best,
+            })
+            break
+
+        reply = ask(
+            llm_creative,
+            system,
+            _optimizer_prompt(best, learn_score, wrong, right, round_number),
+        )
+        candidate = _clean_instructions(reply)
+        if not candidate or len(candidate) < 40:
+            history.append({
+                "round": round_number,
+                "check_score": best_check,
+                "best_check_score": best_check,
+                "learn_score": learn_score,
+                "kept": False,
+                "instructions": best,
+            })
+            break
+
+        candidate_check, _ = score(llm, candidate, check)
+
+        # Require a positive margin on the 100-item check set.  On this set one
+        # accuracy point is one whole question, so ties are not retained.
+        keep = candidate_check >= best_check + 1.0
+        if keep:
+            best = candidate
+            best_check = candidate_check
+            learn_score, learn_rows = score(llm, best, learn)
+
+        history.append({
+            "round": round_number,
+            "check_score": candidate_check,
+            "best_check_score": best_check,
+            "learn_score": learn_score,
+            "kept": keep,
+            "instructions": candidate,
+        })
+
+        # Leave headroom for a failed/repeated call and the final test run.
+        if llm.calls() >= MAX_CALLS - 150:
+            break
+
+    return best, history
 
 
 # Everything below is provided. No edits are needed.

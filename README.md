@@ -108,4 +108,54 @@ questions and the desks' answers were written for this course.
 
 ## Homework 5 solution
 
-(Write your report here: see the handout.)
+### The loop
+
+```mermaid
+flowchart TD
+    A[instructions] --> B[answer learn.json]
+    B --> C[mistakes grouped by question shape]
+    C --> D[optimizer llm_creative writes replacement instructions]
+    D --> E[score candidate on check.json]
+    E --> F{candidate beats best by at least 1 point?}
+    F -- yes --> G[keep candidate and rescore learn.json]
+    F -- no --> H[discard candidate and reuse current learn rows]
+    G --> B
+    H --> C
+```
+
+Each round I answer the current instructions on `learn.json`, group the wrong rows by question shape, and show the optimizer up to eight failures chosen round-robin across the shapes, together with up to six correct rows for contrast. The optimizer is asked to infer general answer conventions from the numerical evidence, to keep rules that are not contradicted, and to avoid any company-specific or value-specific rule. A rewritten instruction set is scored on `check.json` and is kept only if it is at least one percentage point better than the current best; otherwise the previous instructions stay, and the next round uses a different sample of mistakes. The loop stops after five rounds, or as soon as the current instructions answer every `learn.json` example correctly, or when a rewrite is empty or the call budget is close to its limit.
+
+The analyst answers one question with a single call that returns both `{"answer": ...}` and a numeric-only `formula`. When the formula is safe to evaluate it is computed locally with `calc()`, which removes arithmetic slips from the model's own final number; if the expression cannot be evaluated, the model's `answer` field is used as a fallback. Percentage answers are required as percentage numbers, and no rounding is allowed.
+
+### Scores
+
+![Check-set score by round and final test score](history_chart.png)
+
+The run on `public_desk` took 361 model calls and about 4.2 minutes. The initial instructions scored 56% on `check.json`, the first learned rewrite scored 100%, and the same instructions scored 100% on the second-round candidate (so that candidate was not kept). The final instructions then scored 99/100 on `test.json`.
+
+### What the final instructions learned
+
+The kept `best_instructions.txt` recovered the Harbour desk's house style:
+
+- "change" is a signed total percentage change, later year minus earlier year over the earlier year.
+- "growth" over more than one year is a compound annual growth rate; over one year it is the simple percentage change.
+- "by how much" is an amount difference in the table's units, with the sign following the verb.
+- "share" is a percentage number, and a change in a share is the later percentage minus the earlier percentage, in percentage points.
+- "ratio" is a decimal ratio, not multiplied by 100.
+- "average" is the arithmetic mean over exactly the named years.
+
+It also learned general table-reading habits that are not house-style rules but still helped: do not assume the printed column order is chronological, and keep full precision. I did not find a formula rule in the final instructions that was slightly wrong on this desk; the one failing test item came from an empty model reply rather than a wrong formula. The riskiest sentence is the special-case guidance for compound growth when a starting value is zero or the signs change: it is a reasonable hedge, but it is untested on the public set and could be slightly too cautious if a private desk expects a total-change convention there.
+
+### The remaining mistake
+
+The only wrong test answer is `T091`, "By how much did Accounts receivable increase from 2018 to 2019?" The table prints the `2018` column before `2019`, and the correct amount is `199,535 - 173,450 = 26,085`. The model's answer was empty, so this is a failed reply or an unparseable JSON rather than a wrong calculation convention; the instructions specifically say not to assume column order is chronological, which is the right lesson from this item.
+
+### Reflection: guidelines for human-AI collaboration
+
+The best human-AI partnership keeps purpose, judgment, and accountability with the human, and gives the machine the job of generating options, evidence, and fast but reversible drafts. AI should make its reasoning inspectable rather than opaque: it should show the values it used, the calculation it performed, and the uncertainty it has, so a person can challenge any step. Humans decide, and AI should never be able to silently commit to an irreversible action.
+
+To keep developing my own intelligence while using AI, I treat the model as a tutor and a sparring partner instead of a replacement. I attempt the thinking first, use AI to check my work, and require myself to be able to explain and reproduce anything I submit. When AI disagrees with me, I ask for evidence rather than either reflexively deferring or reflexively trusting myself. This keeps the AI an amplifier of my judgment instead of a substitute for it.
+
+AI expands agency when it removes friction from the parts of work I already understand, while leaving me in control of the parts I need to learn and the decisions that carry consequences. I therefore prefer tools with visible steps, easy reversal, and a clear off switch. Automation should reduce the cost of exercising my own choices, not take the choices away.
+
+Building an agent also changes the builder. This homework pushed me to separate "what do I want" from "what rule will generalize", to define a measurable feedback signal, and to accept that a change is only an improvement if a fair test says so. Those habits, more than the loop itself, are the part I want to keep.
