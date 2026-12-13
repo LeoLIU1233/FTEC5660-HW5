@@ -67,7 +67,8 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     ``item`` has "id", "report" (the table and the text) and "question".
     The analyst returns both a numeric answer and a numeric-only formula.  The
     formula is evaluated locally when possible, which avoids arithmetic slips
-    in the model's final answer.
+    in the model's final answer.  If the first reply is not usable JSON, one
+    corrective retry is made (still far below the five-call ceiling).
     """
     system = (
         instructions
@@ -84,17 +85,28 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
         f"QUESTION TYPE: {_question_kind(item['question'])}\n\n"
         f"{item['report']}\n\nQUESTION: {item['question']}"
     )
-    data = parse_json(ask(llm, system, user))
+    for attempt in range(2):
+        data = parse_json(ask(llm, system, user))
 
-    # Evaluate the model's formula rather than trusting potentially slip-prone
-    # mental arithmetic.  Fall back to its reported answer when the expression
-    # uses notation that the safe calculator cannot parse.
-    formula = str(data.get("formula") or "").strip()
-    if formula and not re.search(r"\bround\s*\(", formula, re.I):
-        value = calc(formula)
-        if value is not None and math.isfinite(value):
-            return value
-    return to_float(data.get("answer"))
+        # Evaluate the model's formula rather than trusting potentially
+        # slip-prone mental arithmetic.  Fall back to its reported answer when
+        # the expression uses notation that the safe calculator cannot parse.
+        formula = str(data.get("formula") or "").strip()
+        if formula and not re.search(r"\bround\s*\(", formula, re.I):
+            value = calc(formula)
+            if value is not None and math.isfinite(value):
+                return value
+        number = to_float(data.get("answer"))
+        if number is not None:
+            return number
+        if attempt == 0:
+            user = (
+                "Your previous reply was not a usable JSON object with a "
+                "numeric \"answer\". Return ONLY the requested JSON object, "
+                "and include both \"answer\" and \"formula\".\n\n"
+                f"{item['report']}\n\nQUESTION: {item['question']}"
+            )
+    return None
 
 
 def _question_kind(question: str) -> str:
