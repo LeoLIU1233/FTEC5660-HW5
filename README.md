@@ -159,3 +159,6 @@ To keep developing my own intelligence while using AI, I treat the model as a tu
 AI expands agency when it removes friction from the parts of work I already understand, while leaving me in control of the parts I need to learn and the decisions that carry consequences. I therefore prefer tools with visible steps, easy reversal, and a clear off switch. Automation should reduce the cost of exercising my own choices, not take the choices away.
 
 Building an agent also changes the builder. This homework pushed me to separate "what do I want" from "what rule will generalize", to define a measurable feedback signal, and to accept that a change is only an improvement if a fair test says so. Those habits, more than the loop itself, are the part I want to keep.
+
+A PDF version of this reflection is available at
+[Task3_Reflection.pdf](output/pdf/Task3_Reflection.pdf).
